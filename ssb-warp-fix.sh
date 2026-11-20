@@ -15,6 +15,14 @@
 #      аплинке h3 давал 7/15 и 5/15). Причина: MASQUE over HTTP/3 (QUIC) нестабилен.
 #      Лечение: принудительно h2-only — MASQUE over HTTP/2 (TCP/443): 45/45.
 #
+#   3) Симптом (1.3.0): ложное «WARP НЕ РАБОТАЕТ» из-за чужих проблем. Например,
+#      у cheburcheck.ru протух Let's Encrypt — curl падал с exit 60 (сертификат)
+#      и через WARP, и напрямую, но скрипт засчитывал это как поломку WARP
+#      (метрика «стабильность 10/15» = артефакт). Теперь КАЖДЫЙ недоступный сайт
+#      классифицируется: warp-broken (проблема WARP) / site-cert (протух или чужой
+#      TLS-сертификат сайта) / site-down (сайт лежит и напрямую). Проблемы сайтов
+#      ИСКЛЮЧАЮТСЯ из метрик и вердикта — диагностика точная, без ложных FAIL.
+#
 #   Резерв, если WARP починить не удалось: --ru-direct — правило «.ru/.su -> direct»
 #   в /etc/sing-box/config.json (бэкап, sing-box check, авто-откат).
 #
@@ -43,7 +51,7 @@
 #
 set -uo pipefail
 
-VERSION="1.2.1"
+VERSION="1.3.0"
 CONFIG_DEFAULT="/etc/sing-box/config.json"
 BOXLOG_DEFAULT="/var/lib/sing-box/box.log"
 BACKUP_DIR="/root"
@@ -105,6 +113,12 @@ ssb-warp-fix — ремонт и проверка Cloudflare WARP (warp-cli) н�
   ssb-warp-fix --h2             принудительно MASQUE over HTTP/2 (с автооткатом)
   ssb-warp-fix --no-e2e         не проверять через цепочку sing-box
   ssb-warp-fix --config PATH    другой путь к конфигу sing-box
+  ssb-warp-fix --hosts LIST     свой список .ru-хостов через запятую (тесты)
+
+КЛАССИФИКАЦИЯ НЕДОСТУПНЫХ САЙТОВ (1.3.0)
+  каждый неответивший сайт проверяется: повтор -> без TLS через WARP -> напрямую.
+  warp-broken = проблема WARP (учитывается в вердикте); site-cert / site-down =
+  проблема самого сайта (исключается из метрик, в т.ч. протухший сертификат)
 
 КОДЫ ВОЗВРАТА
   0 WARP здоров и .ru проходят порог | 1 .ru/стабильность ниже порога | 2 фатально
@@ -116,6 +130,11 @@ USAGE
 }
 
 # --------------------------------------------------------------- args --------
+# PROBE_HOSTS="a.ru,b.ru" — свой список .ru-хостов (CLI --hosts имеет приоритет)
+if [ -n "${PROBE_HOSTS:-}" ]; then
+  IFS=',' read -r -a RU_HOSTS <<<"$PROBE_HOSTS"
+  STAB_HOSTS=("${RU_HOSTS[@]:0:3}")
+fi
 while [ $# -gt 0 ]; do
   case "$1" in
     --check|--dry-run) MODE="check" ;;
@@ -126,6 +145,8 @@ while [ $# -gt 0 ]; do
     --e2e)             DO_E2E="auto" ;;
     --port)            shift; WARP_PORT="${1:?--port требует значение}" ;;
     --config)          shift; BOX_CONFIG="${1:?--config требует путь}" ;;
+    --hosts)           shift; IFS=',' read -r -a RU_HOSTS <<<"${1:?--hosts требует список через запятую}"
+                       STAB_HOSTS=("${RU_HOSTS[@]:0:3}") ;;
     --json)            JSON_OUT=1 ;;
     --ru-direct)       ACTION="ru-direct" ;;
     --ru-restore)      ACTION="ru-restore" ;;
@@ -140,12 +161,22 @@ done
 PROXY="${PROXY_HOST}:${WARP_PORT}"
 
 # --------------------------------------------------------------- probes ------
-# http_code <url> [socks|socksh] -> HTTP-код или 000
-http_code() {
-  local url="$1" scheme="${2:-socks5h}" out
-  out=$(curl -x "${scheme}://${PROXY}" -s -m "$TIMEOUT" -o /dev/null -w '%{http_code}' "$url" 2>/dev/null)
+# raw_probe <url> [proxy|direct] [strict|insecure] -> "curl_exit:http_code"
+#   curl_exit — код возврата curl (60/51 = сертификат, 28 = таймаут, 7 = отказ,
+#   56 = обрыв/отказ прокси); http_code — 000 если ответа не было.
+raw_probe() {
+  local url="$1" mode="${2:-proxy}" sec="${3:-strict}" args out rc
+  args=(-s -m "$TIMEOUT" -o /dev/null -w '%{http_code}')
+  [ "$mode" = "proxy" ] && args+=(-x "socks5h://${PROXY}")
+  [ "$sec" = "insecure" ] && args+=(-k)
+  out=$(curl "${args[@]}" "$url" 2>/dev/null); rc=$?
   [ -n "$out" ] || out="000"
-  printf '%s' "$out"
+  printf '%s:%s' "$rc" "$out"
+}
+
+# http_code <url> -> HTTP-код или 000 (строго через WARP)
+http_code() {
+  local r; r=$(raw_probe "$1" proxy strict); printf '%s' "${r#*:}"
 }
 
 # reachable = любой HTTP-код 1xx-5xx (403/307/302 — тоже «дошли»)
@@ -153,34 +184,118 @@ is_reachable() { case "$1" in [1-5][0-9][0-9]) return 0 ;; *) return 1 ;; esac; 
 
 pct() { [ "${2:-0}" -gt 0 ] && echo $(( $1 * 100 / $2 )) || echo 0; }
 
+PROBE_CODE=""
+# probe_strict_retry <host>: строгий запрос через WARP + один повтор через 1 с.
+#   0 = дошли (в PROBE_CODE — код ответа), 1 = обе попытки мимо.
+probe_strict_retry() {
+  local host="$1" r
+  r=$(raw_probe "https://$host" proxy strict); PROBE_CODE="${r#*:}"
+  is_reachable "$PROBE_CODE" && return 0
+  sleep 1
+  r=$(raw_probe "https://$host" proxy strict); PROBE_CODE="${r#*:}"
+  is_reachable "$PROBE_CODE" && return 0
+  return 1
+}
+
+declare -A HOST_CLASS HOST_REASON
+# Классы неотвечающего хоста:
+#   warp-broken — через WARP нет ответа, напрямую работает => ПРОБЛЕМА WARP
+#   site-cert   — TLS-сертификат сайта не проходит проверку (протух/чужой),
+#                 трафик через WARP идёт => НЕ проблема WARP
+#   site-down   — сайт не отвечает ни через WARP, ни напрямую => НЕ проблема WARP
+# site-* исключаются из всех метрик и вердикта.
+is_excluded() { case "${HOST_CLASS[$1]:-}" in site-*) return 0 ;; *) return 1 ;; esac; }
+
+# cert_diag <host>: дополняет HOST_REASON статусом TLS-сертификата сайта
+cert_diag() {
+  local host="$1" pem exp
+  command -v openssl >/dev/null 2>&1 || return 0
+  pem=$(echo | timeout 8 openssl s_client -connect "${host}:443" -servername "$host" 2>/dev/null)
+  [ -n "$pem" ] || return 0
+  exp=$(printf '%s\n' "$pem" | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2-)
+  if printf '%s\n' "$pem" | openssl x509 -noout -checkend 0 >/dev/null 2>&1; then
+    HOST_REASON[$host]+="; сертификат действителен до ${exp:-?}, но недоверенный/чужой (самоподписной или не для этого домена)"
+  else
+    HOST_REASON[$host]+="; сертификат ПРОСРОЧЕН (notAfter=${exp:-?})"
+  fi
+}
+
+# classify_host <host>: для хоста, не ответившего через WARP, определяет,
+# чья это проблема — WARP или сайта. Устанавливает HOST_CLASS[host].
+#   0 = хост жив (транзиент, отложенная попытка прошла), 1 = проблема подтверждена.
+classify_host() {
+  local host="$1" r code warp_rc
+  # отложенная попытка — защита от транзиентов (напр. сразу после перерегистрации WARP)
+  sleep 3
+  r=$(raw_probe "https://$host" proxy strict); code="${r#*:}"
+  if is_reachable "$code"; then
+    HOST_CLASS[$host]="ok"; PROBE_CODE="$code"; return 0
+  fi
+  # 1) через WARP БЕЗ валидации TLS: дошли => трафик WARP пропускает, виноват сертификат сайта
+  r=$(raw_probe "https://$host" proxy insecure); code="${r#*:}"
+  warp_rc="${r%%:*}"
+  if is_reachable "$code"; then
+    HOST_CLASS[$host]="site-cert"
+    HOST_REASON[$host]="TLS-сертификат сайта не проходит проверку (через WARP без валидации TLS ответ есть — WARP трафик пропускает)"
+    cert_diag "$host"; return 1
+  fi
+  # 2) напрямую строго: работает => проблема WARP
+  r=$(raw_probe "https://$host" direct strict); code="${r#*:}"
+  if is_reachable "$code"; then
+    HOST_CLASS[$host]="warp-broken"
+    HOST_REASON[$host]="через WARP нет ответа (curl exit ${warp_rc}), напрямую сайт открывается — проблема WARP"
+    return 1
+  fi
+  # 3) напрямую без валидации TLS: работает => опять сертификат сайта
+  r=$(raw_probe "https://$host" direct insecure); code="${r#*:}"
+  if is_reachable "$code"; then
+    HOST_CLASS[$host]="site-cert"
+    HOST_REASON[$host]="TLS-сертификат сайта не проходит проверку ни через WARP, ни напрямую (не проблема WARP)"
+    cert_diag "$host"; return 1
+  fi
+  HOST_CLASS[$host]="site-down"
+  HOST_REASON[$host]="сайт не отвечает ни через WARP, ни напрямую с сервера (проблема сайта/сети, не WARP; curl exit ${r%%:*})"
+  return 1
+}
+
 probe_ctrl() {
-  local host code pass=0
+  local host pass=0
   NONRU_TOTAL=0; NONRU_OK=0
   for host in "${CTRL_HOSTS[@]}"; do
-    code=$(http_code "https://$host")
+    is_excluded "$host" && continue
     NONRU_TOTAL=$((NONRU_TOTAL+1))
-    if is_reachable "$code"; then
-      pass=$((pass+1)); NONRU_OK=$((NONRU_OK+1)); ok "$host -> $code"
+    if probe_strict_retry "$host"; then
+      pass=$((pass+1)); NONRU_OK=$((NONRU_OK+1)); ok "$host -> $PROBE_CODE"
     else
-      bad "$host -> нет ответа через WARP"
+      classify_host "$host"
+      case "${HOST_CLASS[$host]}" in
+        ok)          pass=$((pass+1)); NONRU_OK=$((NONRU_OK+1)); ok "$host -> $PROBE_CODE (транзиент: повтор прошёл)" ;;
+        warp-broken) bad "$host -> нет ответа через WARP (${HOST_REASON[$host]})" ;;
+        site-*)      NONRU_TOTAL=$((NONRU_TOTAL-1)); warn "$host — исключён из метрик: ${HOST_REASON[$host]}" ;;
+      esac
     fi
   done
-  [ "$pass" -ge 3 ]
+  [ "$NONRU_TOTAL" -ge 2 ] && { [ "$pass" -ge 3 ] || [ "$pass" -eq "$NONRU_TOTAL" ]; }
 }
 
 probe_ru() {
-  local host code pass=0
+  local host
   RU_TOTAL=0; RU_OK=0
   for host in "${RU_HOSTS[@]}"; do
-    code=$(http_code "https://$host")
+    is_excluded "$host" && continue
     RU_TOTAL=$((RU_TOTAL+1))
-    if is_reachable "$code"; then
-      pass=$((pass+1)); RU_OK=$((RU_OK+1)); ok "$host -> $code"
+    if probe_strict_retry "$host"; then
+      RU_OK=$((RU_OK+1)); ok "$host -> $PROBE_CODE"
     else
-      bad "$host -> нет ответа через WARP"
+      classify_host "$host"
+      case "${HOST_CLASS[$host]}" in
+        ok)          RU_OK=$((RU_OK+1)); ok "$host -> $PROBE_CODE (транзиент: повтор прошёл)" ;;
+        warp-broken) bad "$host -> нет ответа через WARP (${HOST_REASON[$host]})" ;;
+        site-*)      RU_TOTAL=$((RU_TOTAL-1)); warn "$host — исключён из метрик: ${HOST_REASON[$host]}" ;;
+      esac
     fi
   done
-  [ "$RU_TOTAL" -gt 0 ] && [ "$(pct "$pass" "$RU_TOTAL")" -ge "$RU_THRESHOLD" ]
+  [ "$RU_TOTAL" -gt 0 ] && [ "$(pct "$RU_OK" "$RU_TOTAL")" -ge "$RU_THRESHOLD" ]
 }
 
 # series: несколько попыток на домен — ловит «флап» (h3 нестабилен на части аплинков)
@@ -188,15 +303,29 @@ probe_stability() {
   local host code pass=0 total=0 i host_ok
   STAB_OK=0; STAB_TOTAL=0
   for host in "${STAB_HOSTS[@]}"; do
+    is_excluded "$host" && continue
     host_ok=0
     for i in $(seq "$STAB_TRIES"); do
-      total=$((total+1))
       code=$(http_code "https://$host")
-      if is_reachable "$code"; then pass=$((pass+1)); host_ok=$((host_ok+1)); fi
+      if is_reachable "$code"; then host_ok=$((host_ok+1)); fi
     done
+    if [ "$host_ok" -eq 0 ]; then
+      # все попытки мимо — выясняем, WARP или сайт (исключаем ложные FAIL)
+      classify_host "$host"
+      case "${HOST_CLASS[$host]}" in
+        site-*)
+          warn "$host — исключён из метрики стабильности: ${HOST_REASON[$host]}"
+          continue ;;
+      esac
+    fi
+    total=$((total+STAB_TRIES)); pass=$((pass+host_ok))
     printf '  %-18s %d/%d\n' "$host" "$host_ok" "$STAB_TRIES"
   done
   STAB_OK=$pass; STAB_TOTAL=$total
+  if [ "$STAB_TOTAL" -eq 0 ]; then
+    info "стабильность: нечего проверять (все сайты исключены как недоступные)"
+    return 0
+  fi
   local p; p=$(pct "$pass" "$total")
   if [ "$p" -ge "$STAB_THRESHOLD" ]; then
     ok "стабильность: $pass/$total (${p}%, порог ${STAB_THRESHOLD}%)"
@@ -209,9 +338,39 @@ probe_stability() {
 probe_all() { probe_ctrl; probe_ru; probe_stability; }
 
 healthy() {
-  [ "$NONRU_OK" -ge 3 ] \
-    && [ "$(pct "$RU_OK" "$RU_TOTAL")" -ge "$RU_THRESHOLD" ] \
-    && [ "$(pct "$STAB_OK" "$STAB_TOTAL")" -ge "$STAB_THRESHOLD" ]
+  # контрольные (зарубежные): >=3 из проверенных, либо все проверенные (если осталось <3)
+  [ "$NONRU_TOTAL" -ge 2 ] || return 1
+  if [ "$NONRU_OK" -lt 3 ] && [ "$NONRU_OK" -lt "$NONRU_TOTAL" ]; then return 1; fi
+  # .ru и стабильность — только по реально проверенным сайтам (site-* исключены)
+  if [ "$RU_TOTAL" -gt 0 ]; then
+    [ "$(pct "$RU_OK" "$RU_TOTAL")" -ge "$RU_THRESHOLD" ] || return 1
+  fi
+  if [ "$STAB_TOTAL" -gt 0 ]; then
+    [ "$(pct "$STAB_OK" "$STAB_TOTAL")" -ge "$STAB_THRESHOLD" ] || return 1
+  fi
+  # хотя бы одна метрика .ru должна быть проверена
+  [ "$RU_TOTAL" -gt 0 ] || [ "$STAB_TOTAL" -gt 0 ]
+}
+
+# nothing_judged — все проверяемые сайты исключены (сами сайты недоступны):
+# оценить WARP невозможно
+nothing_judged() { [ "$RU_TOTAL" -eq 0 ] && [ "$STAB_TOTAL" -eq 0 ]; }
+
+# print_excluded: печатает сайты, исключённые из метрик (проблема сайтов, не WARP)
+EXCLUDED_COUNT=0
+print_excluded() {
+  local h out=""
+  EXCLUDED_COUNT=0
+  for h in $(printf '%s\n' "${!HOST_CLASS[@]}" | sort); do
+    case "${HOST_CLASS[$h]}" in
+      site-*)
+        EXCLUDED_COUNT=$((EXCLUDED_COUNT+1))
+        out="${out}  $(printf '%-24s %s' "$h" "${HOST_REASON[$h]}")"$'\n'
+        ;;
+    esac
+  done
+  [ "$EXCLUDED_COUNT" -gt 0 ] && printf '  исключены (проблема сайта, не WARP):\n%s' "$out"
+  return 0
 }
 
 # ------------------------------------------------------------- warp state ----
@@ -232,14 +391,17 @@ warp_masque_opt() {
   esac
 }
 
-# быстрая проверка «WARP выпускает»: минимум 2 из 3 доменов
+# быстрая проверка «WARP вообще выпускает»: минимум 2 из 3 доменов.
+# Проверка БЕЗ валидации TLS (-k): цель — факт прохождения трафика через WARP,
+# а не исправность сертификатов сайтов (1.3.0: иначе протухший сертификат
+# чужого сайта блокирует валидацию шага h2).
 quick_ok() {
-  local d c ok=0
+  local d r ko=0
   for d in mail.ru yandex.ru cheburcheck.ru; do
-    c=$(http_code "https://$d")
-    is_reachable "$c" && ok=$((ok+1))
+    r=$(raw_probe "https://$d" proxy insecure)
+    is_reachable "${r#*:}" && ko=$((ko+1))
   done
-  [ "$ok" -ge 2 ]
+  [ "$ko" -ge 2 ]
 }
 
 warp_connected() { warp status 2>/dev/null | grep -qi '^Status update: Connected'; }
@@ -343,6 +505,10 @@ e2e_test() {
   log_before=$(box_log_lines "$logf")
 
   for host in cheburcheck.ru yandex.ru ozon.ru wildberries.ru rbc.ru; do
+    if is_excluded "$host"; then
+      info "  e2e $host — пропущен (${HOST_CLASS[$host]}: ${HOST_REASON[$host]})"
+      continue
+    fi
     total=$((total+1))
     code=$(curl -x "socks5h://127.0.0.1:${port}" -s -m "$TIMEOUT" -o /dev/null -w '%{http_code}' "https://$host" 2>/dev/null)
     [ -n "$code" ] || code="000"
@@ -368,7 +534,8 @@ e2e_test() {
     fi
   fi
 
-  [ "$total" -gt 0 ] && [ "$(pct "$ok_cnt" "$total")" -ge "$RU_THRESHOLD" ]
+  [ "$total" -gt 0 ] || { info "e2e: все сайты исключены — сквозной тест не проводился"; return 0; }
+  [ "$(pct "$ok_cnt" "$total")" -ge "$RU_THRESHOLD" ]
 }
 
 e2e_cleanup() {
@@ -599,12 +766,22 @@ if [ "$MODE" = "check" ]; then
   hdr "Итог"
   printf '  WARP exit           : %s\n' "${WARP_IP:-?}"
   printf '  контрольные домены  : %d/%d\n' "$NONRU_OK" "$NONRU_TOTAL"
-  printf '  .ru через WARP      : %d/%d (%d%%, порог %d%%)\n' "$RU_OK" "$RU_TOTAL" "$(pct "$RU_OK" "$RU_TOTAL")" "$RU_THRESHOLD"
-  printf '  стабильность        : %d/%d (%d%%, порог %d%%)\n' "$STAB_OK" "$STAB_TOTAL" "$(pct "$STAB_OK" "$STAB_TOTAL")" "$STAB_THRESHOLD"
+  printf '  .ru через WARP      : %d/%d (%d%%, порог %d%%) — по доступным для проверки\n' "$RU_OK" "$RU_TOTAL" "$(pct "$RU_OK" "$RU_TOTAL")" "$RU_THRESHOLD"
+  printf '  стабильность        : %d/%d (%d%%, порог %d%%) — по доступным для проверки\n' "$STAB_OK" "$STAB_TOTAL" "$(pct "$STAB_OK" "$STAB_TOTAL")" "$STAB_THRESHOLD"
   [ "$E2E_TOTAL" -gt 0 ] && printf '  сквозной тест       : %d/%d\n' "$E2E_OK" "$E2E_TOTAL"
-  if healthy; then VERDICT="ok"; else VERDICT="broken"; fi
-  [ "$JSON_OUT" -eq 1 ] && printf '{"verdict":"%s","warp_ip":"%s","ru_ok":%d,"ru_total":%d,"stab_ok":%d,"stab_total":%d,"nonru_ok":%d,"nonru_total":%d,"e2e_ok":%d,"e2e_total":%d}\n' \
-    "$VERDICT" "$WARP_IP" "$RU_OK" "$RU_TOTAL" "$STAB_OK" "$STAB_TOTAL" "$NONRU_OK" "$NONRU_TOTAL" "$E2E_OK" "$E2E_TOTAL"
+  print_excluded
+  if healthy; then
+    VERDICT="ok"
+    [ "$EXCLUDED_COUNT" -gt 0 ] && printf '  => WARP исправен; исключённые сайты имеют СВОИ проблемы (не WARP).\n'
+  elif nothing_judged; then
+    VERDICT="unknown"
+    printf '  => оценить WARP невозможно: все проверяемые сайты недоступны и напрямую (проблемы сайтов, не WARP).\n'
+  else
+    VERDICT="broken"
+    printf '  => проблемы WARP: недоступные сайты работают напрямую (см. FAIL выше).\n'
+  fi
+  [ "$JSON_OUT" -eq 1 ] && printf '{"verdict":"%s","warp_ip":"%s","ru_ok":%d,"ru_total":%d,"stab_ok":%d,"stab_total":%d,"nonru_ok":%d,"nonru_total":%d,"e2e_ok":%d,"e2e_total":%d,"excluded":%d}\n' \
+    "$VERDICT" "$WARP_IP" "$RU_OK" "$RU_TOTAL" "$STAB_OK" "$STAB_TOTAL" "$NONRU_OK" "$NONRU_TOTAL" "$E2E_OK" "$E2E_TOTAL" "$EXCLUDED_COUNT"
   [ "$VERDICT" = "ok" ] && exit 0 || exit 1
 fi
 
@@ -645,22 +822,34 @@ hdr "4. Итог"
 printf '  WARP exit IP          : %s\n' "${WARP_IP:-нет}"
 printf '  MASQUE HTTP version   : %s\n' "$(warp_http || echo '-')"
 printf '  контрольные домены    : %d/%d\n' "$NONRU_OK" "$NONRU_TOTAL"
-printf '  .ru через WARP        : %d/%d (%d%%, порог %d%%)\n' "$RU_OK" "$RU_TOTAL" "$(pct "$RU_OK" "$RU_TOTAL")" "$RU_THRESHOLD"
-printf '  стабильность          : %d/%d (%d%%, порог %d%%)\n' "$STAB_OK" "$STAB_TOTAL" "$(pct "$STAB_OK" "$STAB_TOTAL")" "$STAB_THRESHOLD"
+printf '  .ru через WARP        : %d/%d (%d%%, порог %d%%) — по доступным для проверки\n' "$RU_OK" "$RU_TOTAL" "$(pct "$RU_OK" "$RU_TOTAL")" "$RU_THRESHOLD"
+printf '  стабильность          : %d/%d (%d%%, порог %d%%) — по доступным для проверки\n' "$STAB_OK" "$STAB_TOTAL" "$(pct "$STAB_OK" "$STAB_TOTAL")" "$STAB_THRESHOLD"
 [ "$E2E_TOTAL" -gt 0 ] && printf '  сквозной тест         : %d/%d\n' "$E2E_OK" "$E2E_TOTAL"
+print_excluded
 
 if healthy; then
   VERDICT="ok"
   printf '\n\033[32mWARP РАБОТАЕТ\033[0m — .ru открываются через WARP (%s)\n' "${WARP_IP:-?}"
-  [ "$JSON_OUT" -eq 1 ] && printf '{"verdict":"ok","warp_ip":"%s","ru_ok":%d,"ru_total":%d,"stab_ok":%d,"stab_total":%d,"nonru_ok":%d,"nonru_total":%d,"e2e_ok":%d,"e2e_total":%d,"fixed":%d}\n' \
-    "${WARP_IP:-}" "$RU_OK" "$RU_TOTAL" "$STAB_OK" "$STAB_TOTAL" "$NONRU_OK" "$NONRU_TOTAL" "$E2E_OK" "$E2E_TOTAL" "$FIXED"
+  [ "$EXCLUDED_COUNT" -gt 0 ] && printf 'Примечание: %d сайт(ов) исключены из проверки — проблемы на их стороне (см. выше), не WARP.\n' "$EXCLUDED_COUNT"
+  [ "$JSON_OUT" -eq 1 ] && printf '{"verdict":"ok","warp_ip":"%s","ru_ok":%d,"ru_total":%d,"stab_ok":%d,"stab_total":%d,"nonru_ok":%d,"nonru_total":%d,"e2e_ok":%d,"e2e_total":%d,"excluded":%d,"fixed":%d}\n' \
+    "${WARP_IP:-}" "$RU_OK" "$RU_TOTAL" "$STAB_OK" "$STAB_TOTAL" "$NONRU_OK" "$NONRU_TOTAL" "$E2E_OK" "$E2E_TOTAL" "$EXCLUDED_COUNT" "$FIXED"
   exit 0
 fi
 
+if nothing_judged; then
+  VERDICT="unknown"
+  printf '\n\033[33mWARP НЕ УДАЛОСЬ ОЦЕНИТЬ\033[0m — все проверяемые сайты недоступны и напрямую с сервера\n'
+  info "это проблемы самих сайтов/сети, а не WARP; проверить выход вручную:"
+  info "  curl -x socks5h://${PROXY} https://api.ipify.org   (должен вернуть IP WARP)"
+  [ "$JSON_OUT" -eq 1 ] && printf '{"verdict":"unknown","warp_ip":"%s","ru_ok":%d,"ru_total":%d,"stab_ok":%d,"stab_total":%d,"nonru_ok":%d,"nonru_total":%d,"e2e_ok":%d,"e2e_total":%d,"excluded":%d,"fixed":%d}\n' \
+    "${WARP_IP:-}" "$RU_OK" "$RU_TOTAL" "$STAB_OK" "$STAB_TOTAL" "$NONRU_OK" "$NONRU_TOTAL" "$E2E_OK" "$E2E_TOTAL" "$EXCLUDED_COUNT" "$FIXED"
+  exit 1
+fi
+
 VERDICT="broken"
-printf '\n\033[31mWARP НЕ РАБОТАЕТ КАК НУЖНО\033[0m — .ru %d/%d, стабильность %d/%d\n' \
+printf '\n\033[31mWARP НЕ РАБОТАЕТ КАК НУЖНО\033[0m — .ru %d/%d, стабильность %d/%d (по доступным для проверки)\n' \
   "$RU_OK" "$RU_TOTAL" "$STAB_OK" "$STAB_TOTAL"
 info "Рекомендация: перевести .ru/.su на прямой маршрут:  $0 --ru-direct"
-[ "$JSON_OUT" -eq 1 ] && printf '{"verdict":"broken","warp_ip":"%s","ru_ok":%d,"ru_total":%d,"stab_ok":%d,"stab_total":%d,"nonru_ok":%d,"nonru_total":%d,"e2e_ok":%d,"e2e_total":%d,"fixed":%d}\n' \
-  "${WARP_IP:-}" "$RU_OK" "$RU_TOTAL" "$STAB_OK" "$STAB_TOTAL" "$NONRU_OK" "$NONRU_TOTAL" "$E2E_OK" "$E2E_TOTAL" "$FIXED"
+[ "$JSON_OUT" -eq 1 ] && printf '{"verdict":"broken","warp_ip":"%s","ru_ok":%d,"ru_total":%d,"stab_ok":%d,"stab_total":%d,"nonru_ok":%d,"nonru_total":%d,"e2e_ok":%d,"e2e_total":%d,"excluded":%d,"fixed":%d}\n' \
+  "${WARP_IP:-}" "$RU_OK" "$RU_TOTAL" "$STAB_OK" "$STAB_TOTAL" "$NONRU_OK" "$NONRU_TOTAL" "$E2E_OK" "$E2E_TOTAL" "$EXCLUDED_COUNT" "$FIXED"
 exit 1
