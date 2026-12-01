@@ -50,13 +50,16 @@
 # пакет cloudflare-warp (репозиторий pkg.cloudflareclient.com), регистрирует
 # устройство и подключает режим proxy на порту WARP_PORT — цепочки установки
 # больше не обрываются на «warp-cli не установлен».
+# ПРОВЕРКА ВРЕМЕНИ (v1.3.2): перед apt сверяет системное время с HTTP Date
+# (кривой RTC на VPS → «Release file is not valid yet» → пакет не ставится);
+# при расхождении ≥5 мин синхронизирует (timesyncd → step с HTTP Date).
 #
 # ОДНОЙ КОМАНДОЙ (свежий сервер):
 #   curl -fsSL https://raw.githubusercontent.com/Anton98567/ssb-warp-fix/main/ssb-warp-fix.sh | bash
 #
 set -uo pipefail
 
-VERSION="1.3.1"
+VERSION="1.3.2"
 CONFIG_DEFAULT="/etc/sing-box/config.json"
 BOXLOG_DEFAULT="/var/lib/sing-box/box.log"
 BACKUP_DIR="/root"
@@ -738,6 +741,44 @@ ru_direct_restore() {
 }
 
 # -------------------------------------------------- установка warp-cli ------
+# ПРОВЕРКА ВРЕМЕНИ (v1.3.2): apt отказывается брать пакеты из репозитория при
+# кривых часах: «Release file ... is not valid yet (invalid for another 5h 41min)»
+# → «Unable to locate package cloudflare-warp». Прецедент 01.12.2026: VPS-нода
+# VPS поднялся с RTC, отстающим на ~16 часов, systemd-timesyncd при старте step
+# не сделал (рапортовал «synchronized»), установка WARP падала. Чиним сами:
+# сверка с HTTP Date доверенного HTTPS-хоста → restart timesyncd → step вручную.
+fix_clock() {
+  local now real skew
+  now=$(date -u +%s)
+  real=$(curl -sI --max-time 10 https://www.cloudflare.com 2>/dev/null \
+        | awk -F': ' 'tolower($1)=="date"{print $2}' \
+        | xargs -I{} date -u -d {} +%s 2>/dev/null)
+  if [ -z "$real" ]; then
+    info "время: проверить не удалось (нет HTTP Date) — продолжаем без синхронизации"
+    return 0
+  fi
+  skew=$((real - now)); [ "$skew" -lt 0 ] && skew=$((-skew))
+  if [ "$skew" -lt 300 ]; then
+    ok "системное время в норме (расхождение с реальным ${skew}с)"
+    return 0
+  fi
+  warn "системное время расходится с реальным на ${skew}с — синхронизирую (иначе apt не поставит пакет)"
+  systemctl restart systemd-timesyncd >/dev/null 2>&1 || true
+  sleep 5
+  now=$(date -u +%s); skew=$((real - now)); [ "$skew" -lt 0 ] && skew=$((-skew))
+  if [ "$skew" -ge 300 ]; then
+    date -u -s "@$real" >/dev/null 2>&1 || true   # fallback: step напрямую с HTTP Date
+  fi
+  hwclock -w >/dev/null 2>&1 || true              # RTC может отсутствовать — не критично
+  now=$(date -u +%s); skew=$((real - now)); [ "$skew" -lt 0 ] && skew=$((-skew))
+  if [ "$skew" -lt 300 ]; then
+    ok "время синхронизировано (расхождение ${skew}с)"
+  else
+    bad "время всё ещё расходится на ${skew}с — apt может не поставить пакет"
+  fi
+  return 0
+}
+
 # Цепочки установки (…) падали на «warp-cli не установлен»: сам скрипт его не
 # ставил, а ssb-add-order / add_tiktok_warp прописывают правила на outbound
 # "warp" (SOCKS 127.0.0.1:40000). Теперь ставим сами: пакет называется
@@ -746,6 +787,7 @@ ensure_warp_cli() {
   command -v warp-cli >/dev/null 2>&1 && return 0
   hdr "warp-cli не найден — устанавливаю пакет cloudflare-warp"
   command -v apt-get >/dev/null 2>&1 || { bad "нет apt-get — установите WARP-клиент вручную"; return 1; }
+  fix_clock
   local codename keyring list
   codename=$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-}")
   [ -n "$codename" ] || codename="noble"
@@ -759,9 +801,15 @@ ensure_warp_cli() {
     rm -f /tmp/cloudflare-warp-key.gpg
   fi
   [ -f "$list" ] || echo "deb [signed-by=$keyring] https://pkg.cloudflareclient.com/ $codename main" > "$list"
-  apt-get update -o Dir::Etc::sourcelist="$list" -o Dir::Etc::sourceparts=/dev/null -o APT::Get::List-Cleanup=0 >/dev/null 2>&1 || true
-  DEBIAN_FRONTEND=noninteractive apt-get install -y cloudflare-warp >/dev/null 2>&1
-  command -v warp-cli >/dev/null 2>&1 || { bad "пакет cloudflare-warp не установился (apt install cloudflare-warp)"; return 1; }
+  local aptlog=/tmp/ssb-warp-fix-apt.log
+  apt-get update -o Dir::Etc::sourcelist="$list" -o Dir::Etc::sourceparts=/dev/null -o APT::Get::List-Cleanup=0 >"$aptlog" 2>&1 || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y cloudflare-warp >>"$aptlog" 2>&1
+  if ! command -v warp-cli >/dev/null 2>&1; then
+    bad "пакет cloudflare-warp не установился (apt install cloudflare-warp)"
+    info "последние строки apt ($aptlog):"
+    tail -5 "$aptlog" 2>/dev/null | sed 's/^/       /'
+    return 1
+  fi
   ok "warp-cli установлен: $(warp-cli --version 2>/dev/null | head -1)"
   systemctl enable --now warp-svc >/dev/null 2>&1 || true
   sleep 2
