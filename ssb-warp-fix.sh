@@ -44,14 +44,19 @@
 # КОДЫ ВОЗВРАТА
 #   0 — WARP здоров, .ru проходят порог, стабильность в норме
 #   1 — WARP отвечает, но .ru/стабильность ниже порога
-#   2 — фатально: нет root / нет warp-cli / сервис не поднимается
+#   2 — фатально: нет root / warp-cli не установлен и автоустановка не удалась / сервис не поднимается
+#
+# УСТАНОВКА WARP-КЛИЕНТА (v1.3.1): если warp-cli не найден, скрипт САМ ставит
+# пакет cloudflare-warp (репозиторий pkg.cloudflareclient.com), регистрирует
+# устройство и подключает режим proxy на порту WARP_PORT — цепочки установки
+# больше не обрываются на «warp-cli не установлен».
 #
 # ОДНОЙ КОМАНДОЙ (свежий сервер):
 #   curl -fsSL https://raw.githubusercontent.com/Anton98567/ssb-warp-fix/main/ssb-warp-fix.sh | bash
 #
 set -uo pipefail
 
-VERSION="1.3.0"
+VERSION="1.3.1"
 CONFIG_DEFAULT="/etc/sing-box/config.json"
 BOXLOG_DEFAULT="/var/lib/sing-box/box.log"
 BACKUP_DIR="/root"
@@ -732,9 +737,61 @@ ru_direct_restore() {
   ok "правило .ru -> direct удалено, конфиг перезапущен"
 }
 
+# -------------------------------------------------- установка warp-cli ------
+# Цепочки установки (…) падали на «warp-cli не установлен»: сам скрипт его не
+# ставил, а ssb-add-order / add_tiktok_warp прописывают правила на outbound
+# "warp" (SOCKS 127.0.0.1:40000). Теперь ставим сами: пакет называется
+# cloudflare-warp (бинарник warp-cli), репозиторий pkg.cloudflareclient.com.
+ensure_warp_cli() {
+  command -v warp-cli >/dev/null 2>&1 && return 0
+  hdr "warp-cli не найден — устанавливаю пакет cloudflare-warp"
+  command -v apt-get >/dev/null 2>&1 || { bad "нет apt-get — установите WARP-клиент вручную"; return 1; }
+  local codename keyring list
+  codename=$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-}")
+  [ -n "$codename" ] || codename="noble"
+  keyring=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+  list=/etc/apt/sources.list.d/cloudflare-client.list
+  if [ ! -s "$keyring" ]; then
+    curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg -o /tmp/cloudflare-warp-key.gpg \
+      && { gpg --dearmor </tmp/cloudflare-warp-key.gpg >"$keyring" 2>/dev/null \
+           || cp /tmp/cloudflare-warp-key.gpg "$keyring"; } \
+      || { bad "не удалось получить ключ репозитория Cloudflare"; rm -f /tmp/cloudflare-warp-key.gpg; return 1; }
+    rm -f /tmp/cloudflare-warp-key.gpg
+  fi
+  [ -f "$list" ] || echo "deb [signed-by=$keyring] https://pkg.cloudflareclient.com/ $codename main" > "$list"
+  apt-get update -o Dir::Etc::sourcelist="$list" -o Dir::Etc::sourceparts=/dev/null -o APT::Get::List-Cleanup=0 >/dev/null 2>&1 || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y cloudflare-warp >/dev/null 2>&1
+  command -v warp-cli >/dev/null 2>&1 || { bad "пакет cloudflare-warp не установился (apt install cloudflare-warp)"; return 1; }
+  ok "warp-cli установлен: $(warp-cli --version 2>/dev/null | head -1)"
+  systemctl enable --now warp-svc >/dev/null 2>&1 || true
+  sleep 2
+  if ! warp status 2>/dev/null | grep -qi "connected"; then
+    warp registration show >/dev/null 2>&1 || warp registration new >/dev/null 2>&1 || true
+    warp mode proxy >/dev/null 2>&1 || true
+    warp proxy port "$WARP_PORT" >/dev/null 2>&1 || true
+    warp connect >/dev/null 2>&1 || true
+    local i
+    for i in $(seq 1 12); do
+      warp status 2>/dev/null | grep -qi "connected" && break
+      sleep 5
+    done
+  fi
+  if warp status 2>/dev/null | grep -qi "connected"; then
+    ok "WARP подключён (режим proxy, SOCKS ${PROXY})"
+  else
+    bad "WARP не подключился — продолжаю диагностику (см. вывод ниже)"
+  fi
+  return 0
+}
+
 # ------------------------------------------------------------------ main -----
 [ "$(id -u)" -eq 0 ] || die "нужен root"
-command -v warp-cli >/dev/null 2>&1 || die "warp-cli не установлен"
+if ! command -v warp-cli >/dev/null 2>&1; then
+  if [ "$MODE" = "check" ]; then
+    die "warp-cli не установлен (режим --check ничего не ставит: запустите без --check — скрипт сам поставит cloudflare-warp)"
+  fi
+  ensure_warp_cli || die "warp-cli не установлен и автоматическая установка не удалась (apt install cloudflare-warp)"
+fi
 command -v jq >/dev/null 2>&1 || die "jq не установлен (apt install jq)"
 command -v curl >/dev/null 2>&1 || die "curl не установлен"
 
